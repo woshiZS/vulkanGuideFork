@@ -28,4 +28,18 @@ public:
 
 	//run main loop
 	void run();
+private:
+
+	void initVulkan();
+	void initSwapChain();
+	void initCommands();
+	void initSyncStructures();
+
+	// data region
+	VkInstance mInstance;
+	VkPhysicalDevice mPhysicalDevice;
+	VkDevice mLogicalDevice;
+	VkDebugUtilsMessengerEXT mDebugMessenger;
+	VkSwapchainKHR mSwapChain;
+	VkSurfaceKHR mSurface;
 };

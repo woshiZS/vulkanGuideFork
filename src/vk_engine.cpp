@@ -1,5 +1,7 @@
 ﻿//> includes
 #include "vk_engine.h"
+#include "VkBootstrap.h"
+#include <iostream>
 
 #include <SDL.h>
 #include <SDL_vulkan.h>
@@ -31,6 +33,11 @@ void VulkanEngine::init()
         _windowExtent.width,
         _windowExtent.height,
         window_flags);
+
+    initVulkan();
+    initSwapChain();
+    initCommands();
+    initSyncStructures();
 
     // everything went fine
     _isInitialized = true;
@@ -84,4 +91,53 @@ void VulkanEngine::run()
 
         draw();
     }
+}
+
+void VulkanEngine::initVulkan()
+{
+    // may add instance layer extension later.
+    vkb::InstanceBuilder instanceBuilder;
+    instanceBuilder
+        .set_app_name("Vulkan PlayGround")
+        .set_engine_name("Jason Engine")
+        .require_api_version(1, 4, 0);
+#if defined(_DEBUG)
+    instanceBuilder.enable_validation_layers().use_default_debug_messenger();
+#endif // defined(_DEBUG)
+    auto instanceRet = instanceBuilder.build();
+
+    if (!instanceRet)
+    {
+        std::cerr << "Failed to create vulkan Instance!";
+        return;
+    }
+
+    vkb::Instance vkbInstance = instanceRet.value();
+
+    mInstance = vkbInstance.instance;
+    mDebugMessenger = vkbInstance.debug_messenger;
+
+    // create surface and pick physical device
+    SDL_Vulkan_CreateSurface(_window, mInstance, &mSurface);
+
+    vkb::PhysicalDeviceSelector physicalDeviceSelector{ vkbInstance };
+
+    // add features
+    VkPhysicalDeviceVulkan13Features features13{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+    features13.dynamicRendering = true;
+    features13.synchronization2 = true;
+
+    VkPhysicalDeviceVulkan12Features features12{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    features12.bufferDeviceAddress = true;
+    features12.descriptorIndexing = true;
+
+    vkb::PhysicalDevice vkbPhyDevice = physicalDeviceSelector.set_minimum_version(1, 3).set_required_features_13(features13)
+        .set_required_features_12(features12).set_surface(mSurface).select().value();
+
+    mPhysicalDevice = vkbPhyDevice.physical_device;
+
+    // create logical device
+    vkb::DeviceBuilder deviceBuilder{ vkbPhyDevice };
+    vkb::Device vkbDevice = deviceBuilder.build().value();
+    mLogicalDevice = vkbDevice.device;
 }
