@@ -7,6 +7,7 @@
 #include <SDL_vulkan.h>
 
 #include <vk_initializers.h>
+#include <vk_images.h>
 #include <vk_types.h>
 
 #include <chrono>
@@ -43,10 +44,35 @@ void VulkanEngine::init()
     _isInitialized = true;
 }
 
+FrameData& VulkanEngine::getCurrentFrame()
+{
+    return mFrames[_frameNumber % FRAME_OVERLAP];
+}
+
 void VulkanEngine::cleanup()
 {
     if (_isInitialized) {
+        vkDeviceWaitIdle(mLogicalDevice);
 
+        for (size_t i = 0; i < FRAME_OVERLAP; ++i)
+        {
+            vkDestroyCommandPool(mLogicalDevice, mFrames[i].mCommandPool, nullptr);
+            vkDestroySemaphore(mLogicalDevice, mFrames[i].mSwapChainSemaphore, nullptr);
+            vkDestroyFence(mLogicalDevice, mFrames[i].mRenderFence, nullptr);
+        }
+
+        for (size_t i = 0; i < mRenderFinishedSemaphores.size(); ++i)
+        {
+            vkDestroySemaphore(mLogicalDevice, mRenderFinishedSemaphores[i], nullptr);
+        }
+
+        destroySwapChain();
+
+        vkDestroySurfaceKHR(mInstance, mSurface, nullptr);
+        vkDestroyDevice(mLogicalDevice, nullptr);
+
+        vkb::destroy_debug_utils_messenger(mInstance, mDebugMessenger);
+        vkDestroyInstance(mInstance, nullptr);
         SDL_DestroyWindow(_window);
     }
 
@@ -56,7 +82,51 @@ void VulkanEngine::cleanup()
 
 void VulkanEngine::draw()
 {
-    // nothing yet
+    VK_CHECK(vkWaitForFences(mLogicalDevice, 1, &getCurrentFrame().mRenderFence, true, -1));
+    VK_CHECK(vkResetFences(mLogicalDevice, 1, &getCurrentFrame().mRenderFence));
+    uint32_t swapchainImageIndex;
+    VK_CHECK(vkAcquireNextImageKHR(mLogicalDevice, mSwapChain, -1, getCurrentFrame().mSwapChainSemaphore, VK_NULL_HANDLE, &swapchainImageIndex));
+    VkCommandBuffer cmd = getCurrentFrame().mCommandBuffer;
+    VK_CHECK(vkResetCommandBuffer(cmd, 0));
+    VkCommandBufferBeginInfo beginInfo = vkinit::command_buffer_begin_info(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
+    // start recording from now on.
+    vkutil::transitionImage(cmd, mSwapChainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    VkClearColorValue clearValue;
+    float flash = std::abs(std::sin(_frameNumber / 120.f));
+    clearValue = { {0.f, 0.f, flash, 1.f} };
+
+    VkImageSubresourceRange clearRange = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
+
+    // clear image
+    vkCmdClearColorImage(cmd, mSwapChainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
+
+    // transite the image to present image layout
+    vkutil::transitionImage(cmd, mSwapChainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    
+    VK_CHECK(vkEndCommandBuffer(cmd));
+
+    // construct submit info2
+    VkCommandBufferSubmitInfo cmdInfo = vkinit::command_buffer_submit_info(cmd);
+    VkSemaphoreSubmitInfo waitInfo = vkinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR, getCurrentFrame().mSwapChainSemaphore);
+    VkSemaphoreSubmitInfo signalInfo = vkinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, mRenderFinishedSemaphores[swapchainImageIndex]);
+    
+    VkSubmitInfo2 submitInfo = vkinit::submit_info(&cmdInfo, &signalInfo, &waitInfo);
+
+    VK_CHECK(vkQueueSubmit2(mGraphicQueue, 1, &submitInfo, getCurrentFrame().mRenderFence));
+
+    // present the image
+    VkPresentInfoKHR presentInfo{ .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+    presentInfo.pNext = nullptr;
+    presentInfo.swapchainCount = 1;
+    presentInfo.pSwapchains = &mSwapChain;
+    presentInfo.waitSemaphoreCount = 1;
+    presentInfo.pWaitSemaphores = &mRenderFinishedSemaphores[swapchainImageIndex];
+    presentInfo.pImageIndices = &swapchainImageIndex;
+
+    VK_CHECK(vkQueuePresentKHR(mGraphicQueue, &presentInfo));
+
+    ++_frameNumber;
 }
 
 void VulkanEngine::run()
@@ -69,6 +139,7 @@ void VulkanEngine::run()
         // Handle events on queue
         while (SDL_PollEvent(&e) != 0) {
             // close the window when user alt-f4s or clicks the X button
+            fmt::println("Recieved input event type {}", e.type);
             if (e.type == SDL_QUIT)
                 bQuit = true;
 
@@ -140,4 +211,74 @@ void VulkanEngine::initVulkan()
     vkb::DeviceBuilder deviceBuilder{ vkbPhyDevice };
     vkb::Device vkbDevice = deviceBuilder.build().value();
     mLogicalDevice = vkbDevice.device;
+
+    mGraphicQueue = vkbDevice.get_queue(vkb::QueueType::graphics).value();
+    mGraphicQueueFamily = vkbDevice.get_queue_index(vkb::QueueType::graphics).value();
+}
+
+void VulkanEngine::initSwapChain() 
+{
+    createSwapChain(_windowExtent.width, _windowExtent.height);
+}
+
+void VulkanEngine::initCommands() 
+{
+    VkCommandPoolCreateInfo commandPoolInfo = vkinit::command_pool_create_info(mGraphicQueueFamily, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT);
+
+    for (size_t i = 0; i < FRAME_OVERLAP; ++i)
+    {
+        VK_CHECK(vkCreateCommandPool(mLogicalDevice, &commandPoolInfo, nullptr, &mFrames[i].mCommandPool));
+
+        VkCommandBufferAllocateInfo cmdAllocInfo = vkinit::command_buffer_allocate_info(mFrames[i].mCommandPool, 1);
+
+        VK_CHECK(vkAllocateCommandBuffers(mLogicalDevice, &cmdAllocInfo, &mFrames[i].mCommandBuffer));
+    }
+}
+
+void VulkanEngine::initSyncStructures() 
+{
+    VkFenceCreateInfo fenceInfo = vkinit::fence_create_info(VK_FENCE_CREATE_SIGNALED_BIT);
+    VkSemaphoreCreateInfo semaphoreInfo = vkinit::semaphore_create_info();
+
+    for (size_t i = 0; i < FRAME_OVERLAP; ++i)
+    {
+        VK_CHECK(vkCreateFence(mLogicalDevice, &fenceInfo, nullptr, &mFrames[i].mRenderFence));
+        VK_CHECK(vkCreateSemaphore(mLogicalDevice, &semaphoreInfo, nullptr, &mFrames[i].mSwapChainSemaphore));
+    }
+    // create swapchain wait semaphores.
+    mRenderFinishedSemaphores.resize(mSwapChainImages.size());
+    for (size_t i = 0; i < mRenderFinishedSemaphores.size(); ++i)
+    {
+        VK_CHECK(vkCreateSemaphore(mLogicalDevice, &semaphoreInfo, nullptr, &mRenderFinishedSemaphores[i]));
+    }
+}
+
+void VulkanEngine::createSwapChain(uint32_t width, uint32_t height)
+{
+    vkb::SwapchainBuilder swapChainBuilder{ mPhysicalDevice, mLogicalDevice, mSurface };
+
+    mSwapChainFormat = VK_FORMAT_R8G8B8A8_UNORM;
+
+    vkb::Swapchain vkbSwapChain = swapChainBuilder
+        .set_desired_format(VkSurfaceFormatKHR{ .format = mSwapChainFormat, .colorSpace = VK_COLORSPACE_SRGB_NONLINEAR_KHR })
+        .set_desired_present_mode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)
+        .set_desired_extent(width, height)
+        .add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+        .build()
+        .value();
+    
+    mSwapChainExtent = vkbSwapChain.extent;
+    mSwapChain = vkbSwapChain.swapchain;
+    mSwapChainImages = vkbSwapChain.get_images().value();
+    mSwapChainImageViews = vkbSwapChain.get_image_views().value();
+}
+
+void VulkanEngine::destroySwapChain()
+{
+    for (size_t i = 0; i < mSwapChainImageViews.size(); ++i)
+    {
+        vkDestroyImageView(mLogicalDevice, mSwapChainImageViews[i], nullptr);
+    }
+
+    vkDestroySwapchainKHR(mLogicalDevice, mSwapChain, nullptr);
 }

@@ -5,6 +5,16 @@
 
 #include <vk_types.h>
 
+struct FrameData
+{
+	VkCommandPool mCommandPool;
+	VkCommandBuffer mCommandBuffer;
+	VkSemaphore mSwapChainSemaphore;
+	VkFence mRenderFence;
+};
+
+constexpr unsigned int FRAME_OVERLAP = 2;
+
 class VulkanEngine {
 public:
 
@@ -34,12 +44,28 @@ private:
 	void initSwapChain();
 	void initCommands();
 	void initSyncStructures();
+	
+	void createSwapChain(uint32_t width, uint32_t height);
+	void destroySwapChain();
+
+	FrameData& getCurrentFrame();
+
 
 	// data region
 	VkInstance mInstance;
 	VkPhysicalDevice mPhysicalDevice;
 	VkDevice mLogicalDevice;
 	VkDebugUtilsMessengerEXT mDebugMessenger;
-	VkSwapchainKHR mSwapChain;
 	VkSurfaceKHR mSurface;
+	VkSwapchainKHR mSwapChain;
+	VkFormat mSwapChainFormat;
+
+	std::vector<VkImage> mSwapChainImages;
+	std::vector<VkImageView> mSwapChainImageViews;
+	VkExtent2D mSwapChainExtent;
+
+	FrameData mFrames[FRAME_OVERLAP];
+	std::vector<VkSemaphore> mRenderFinishedSemaphores;
+	VkQueue mGraphicQueue;
+	uint32_t mGraphicQueueFamily;
 };
