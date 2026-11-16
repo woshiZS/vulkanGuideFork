@@ -29,3 +29,12 @@
             abort();                                                    \
         }                                                               \
     } while (0)
+
+struct AllocatedImage
+{
+    VkImage mImage;
+    VkImageView mImageView;
+    VmaAllocation mAllocation;
+    VkExtent3D mImageExtent;
+    VkFormat mImageFormat;
+};

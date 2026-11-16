@@ -1,6 +1,8 @@
 ﻿//> includes
 #include "vk_engine.h"
 #include "VkBootstrap.h"
+#define VMA_IMPLEMENTATION
+#include "vk_mem_alloc.h"
 #include <iostream>
 
 #include <SDL.h>
@@ -66,6 +68,8 @@ void VulkanEngine::cleanup()
             vkDestroySemaphore(mLogicalDevice, mRenderFinishedSemaphores[i], nullptr);
         }
 
+        mMainDeletionQueue.flush();
+
         destroySwapChain();
 
         vkDestroySurfaceKHR(mInstance, mSurface, nullptr);
@@ -84,26 +88,30 @@ void VulkanEngine::draw()
 {
     VK_CHECK(vkWaitForFences(mLogicalDevice, 1, &getCurrentFrame().mRenderFence, true, -1));
     VK_CHECK(vkResetFences(mLogicalDevice, 1, &getCurrentFrame().mRenderFence));
+    getCurrentFrame().mDeletionQueue.flush();
     uint32_t swapchainImageIndex;
     VK_CHECK(vkAcquireNextImageKHR(mLogicalDevice, mSwapChain, -1, getCurrentFrame().mSwapChainSemaphore, VK_NULL_HANDLE, &swapchainImageIndex));
     VkCommandBuffer cmd = getCurrentFrame().mCommandBuffer;
     VK_CHECK(vkResetCommandBuffer(cmd, 0));
+
+    mDrawExtent.width = mDrawImage.mImageExtent.width;
+    mDrawExtent.height = mDrawImage.mImageExtent.height;
+
     VkCommandBufferBeginInfo beginInfo = vkinit::command_buffer_begin_info(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
     VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
     // start recording from now on.
-    vkutil::transitionImage(cmd, mSwapChainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    VkClearColorValue clearValue;
-    float flash = std::abs(std::sin(_frameNumber / 120.f));
-    clearValue = { {0.f, 0.f, flash, 1.f} };
-
-    VkImageSubresourceRange clearRange = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
-
-    // clear image
-    vkCmdClearColorImage(cmd, mSwapChainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
-
-    // transite the image to present image layout
-    vkutil::transitionImage(cmd, mSwapChainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    vkutil::transitionImage(cmd, mDrawImage.mImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     
+    drawBackground(cmd);
+
+    // transite the image to transfer source layout
+    vkutil::transitionImage(cmd, mDrawImage.mImage, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    
+    vkutil::transitionImage(cmd, mSwapChainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+    vkutil::copyImageToImage(cmd, mDrawImage.mImage, mSwapChainImages[swapchainImageIndex], mDrawExtent, mSwapChainExtent);
+
+    vkutil::transitionImage(cmd, mSwapChainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     VK_CHECK(vkEndCommandBuffer(cmd));
 
     // construct submit info2
@@ -214,11 +222,57 @@ void VulkanEngine::initVulkan()
 
     mGraphicQueue = vkbDevice.get_queue(vkb::QueueType::graphics).value();
     mGraphicQueueFamily = vkbDevice.get_queue_index(vkb::QueueType::graphics).value();
+
+    // init the memory allocator
+    VmaAllocatorCreateInfo allocInfo{};
+    allocInfo.physicalDevice = mPhysicalDevice;
+    allocInfo.device = mLogicalDevice;
+    allocInfo.instance = mInstance;
+    allocInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    vmaCreateAllocator(&allocInfo, &mAllocator);
+
+    mMainDeletionQueue.push_functions([&]()
+        {
+            vmaDestroyAllocator(mAllocator);
+        }
+    );
 }
 
-void VulkanEngine::initSwapChain() 
+void VulkanEngine::initSwapChain()
 {
     createSwapChain(_windowExtent.width, _windowExtent.height);
+
+    VkExtent3D drawImageExtent = { _windowExtent.width, _windowExtent.height, 1 };
+    mDrawImage.mImageFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    mDrawImage.mImageExtent = drawImageExtent;
+
+    VkImageUsageFlags drawImageUsages{};
+    drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    drawImageUsages |= VK_IMAGE_USAGE_STORAGE_BIT;
+    drawImageUsages |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+    VkImageCreateInfo imageInfo = vkinit::image_create_info(mDrawImage.mImageFormat, drawImageUsages, drawImageExtent);
+    
+    // allocate image using vma
+    VmaAllocationCreateInfo vmaInfo{};
+    vmaInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY; // gpu read/write fastest.
+    vmaInfo.requiredFlags = VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    vmaCreateImage(mAllocator, &imageInfo, &vmaInfo, &mDrawImage.mImage, &mDrawImage.mAllocation, nullptr);
+
+    VkImageViewCreateInfo imageViewInfo = vkinit::imageview_create_info(mDrawImage.mImageFormat, mDrawImage.mImage, VK_IMAGE_ASPECT_COLOR_BIT);
+
+    VK_CHECK(vkCreateImageView(mLogicalDevice, &imageViewInfo, nullptr, &mDrawImage.mImageView));
+
+    mMainDeletionQueue.push_functions([&]()
+        {
+            vkDestroyImageView(mLogicalDevice, mDrawImage.mImageView, nullptr);
+            vmaDestroyImage(mAllocator, mDrawImage.mImage, mDrawImage.mAllocation);
+        }
+    );
+
+
 }
 
 void VulkanEngine::initCommands() 
@@ -281,4 +335,16 @@ void VulkanEngine::destroySwapChain()
     }
 
     vkDestroySwapchainKHR(mLogicalDevice, mSwapChain, nullptr);
+}
+
+void VulkanEngine::drawBackground(VkCommandBuffer cmd)
+{
+    VkClearColorValue clearValue;
+    float flash = std::abs(std::sin(_frameNumber / 120.f));
+    clearValue = { {0.f, 0.f, flash, 1.f} };
+
+    VkImageSubresourceRange clearRange = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
+
+    // clear image
+    vkCmdClearColorImage(cmd, mDrawImage.mImage, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
 }

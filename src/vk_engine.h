@@ -5,12 +5,33 @@
 
 #include <vk_types.h>
 
+struct DeletionQueue
+{
+	std::deque<std::function<void()>> deletors;
+
+	void push_functions(std::function<void()>&& function)
+	{
+		deletors.push_back(function);
+	}
+
+	void flush()
+	{
+		for (auto it = deletors.rbegin(); it != deletors.rend(); ++it)
+		{
+			(*it)();
+		}
+
+		deletors.clear();
+	}
+};
+
 struct FrameData
 {
 	VkCommandPool mCommandPool;
 	VkCommandBuffer mCommandBuffer;
 	VkSemaphore mSwapChainSemaphore;
 	VkFence mRenderFence;
+	DeletionQueue mDeletionQueue;
 };
 
 constexpr unsigned int FRAME_OVERLAP = 2;
@@ -49,7 +70,8 @@ private:
 	void destroySwapChain();
 
 	FrameData& getCurrentFrame();
-
+	
+	void drawBackground(VkCommandBuffer cmd);
 
 	// data region
 	VkInstance mInstance;
@@ -68,4 +90,8 @@ private:
 	std::vector<VkSemaphore> mRenderFinishedSemaphores;
 	VkQueue mGraphicQueue;
 	uint32_t mGraphicQueueFamily;
+	DeletionQueue mMainDeletionQueue;
+	VmaAllocator mAllocator;
+	AllocatedImage mDrawImage;
+	VkExtent2D mDrawExtent;
 };
