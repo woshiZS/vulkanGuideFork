@@ -11,6 +11,7 @@
 #include <vk_initializers.h>
 #include <vk_images.h>
 #include <vk_types.h>
+#include <vk_pipelines.h>
 
 #include <chrono>
 #include <thread>
@@ -41,6 +42,8 @@ void VulkanEngine::init()
     initSwapChain();
     initCommands();
     initSyncStructures();
+    initDescriptors();
+    initPipelines();
 
     // everything went fine
     _isInitialized = true;
@@ -307,6 +310,93 @@ void VulkanEngine::initSyncStructures()
     }
 }
 
+void VulkanEngine::initDescriptors()
+{
+    std::vector<DescriptorAllocator::PollSizeRatio> sizes
+    {
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1.f}
+    };
+
+    mGlobalDescriptorAllocator.initPool(mLogicalDevice, 10, sizes);
+
+    {
+        DescriptorLayoutBuilder builder;
+        builder.addBinding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        mDrawImageDescriptorLayout = builder.build(mLogicalDevice, VK_SHADER_STAGE_COMPUTE_BIT, nullptr, 0);
+    }
+
+    mDrawImageDescriptor = mGlobalDescriptorAllocator.allocate(mLogicalDevice, mDrawImageDescriptorLayout);
+
+    VkDescriptorImageInfo imageInfo{};
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    imageInfo.imageView = mDrawImage.mImageView;
+
+    VkWriteDescriptorSet drawImageWrite{};
+    drawImageWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    drawImageWrite.pNext = nullptr;
+
+    drawImageWrite.dstBinding = 1;
+    drawImageWrite.dstSet = mDrawImageDescriptor;
+    drawImageWrite.descriptorCount = 1;
+    drawImageWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    drawImageWrite.pImageInfo = &imageInfo;
+
+    vkUpdateDescriptorSets(mLogicalDevice, 1, &drawImageWrite, 0, nullptr);
+
+    mMainDeletionQueue.push_functions(
+        [&]() 
+        {
+            mGlobalDescriptorAllocator.destroyPool(mLogicalDevice);
+            vkDestroyDescriptorSetLayout(mLogicalDevice, mDrawImageDescriptorLayout, nullptr);
+        }
+    );
+}
+
+void VulkanEngine::initPipelines()
+{
+    initBackgroundPipelines();
+}
+
+void VulkanEngine::initBackgroundPipelines()
+{
+    VkPipelineLayoutCreateInfo computeLayout{};
+    computeLayout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    computeLayout.pNext = nullptr;
+    computeLayout.setLayoutCount = 1;
+    computeLayout.pSetLayouts = &mDrawImageDescriptorLayout;
+    VK_CHECK(vkCreatePipelineLayout(mLogicalDevice, &computeLayout, nullptr, &mGradientPipelineLayout));
+
+    VkShaderModule computeShader;
+    if (!vkutil::loadShaderModule("shaders/gradient.comp.spv", mLogicalDevice, &computeShader))
+    {
+        fmt::print("Error when building the compute shader.\n");
+    }
+
+    VkPipelineShaderStageCreateInfo stageInfo{};
+    stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stageInfo.pNext = nullptr;
+    stageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stageInfo.module = computeShader;
+    stageInfo.pName = "main";
+
+    VkComputePipelineCreateInfo computePipelineCreateInfo{};
+    computePipelineCreateInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    computePipelineCreateInfo.pNext = nullptr;
+    computePipelineCreateInfo.layout = mGradientPipelineLayout;
+    computePipelineCreateInfo.stage = stageInfo;
+
+    VK_CHECK(vkCreateComputePipelines(mLogicalDevice, VK_NULL_HANDLE, 1, &computePipelineCreateInfo, nullptr, &mGradientPipeline));
+
+    vkDestroyShaderModule(mLogicalDevice, computeShader, nullptr);
+
+    mMainDeletionQueue.push_functions([&]()
+        {
+            vkDestroyPipelineLayout(mLogicalDevice, mGradientPipelineLayout, nullptr);
+            vkDestroyPipeline(mLogicalDevice, mGradientPipeline, NULL);
+        }
+    );
+}
+
 void VulkanEngine::createSwapChain(uint32_t width, uint32_t height)
 {
     vkb::SwapchainBuilder swapChainBuilder{ mPhysicalDevice, mLogicalDevice, mSurface };
@@ -346,5 +436,9 @@ void VulkanEngine::drawBackground(VkCommandBuffer cmd)
     VkImageSubresourceRange clearRange = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
 
     // clear image
-    vkCmdClearColorImage(cmd, mDrawImage.mImage, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
+    // vkCmdClearColorImage(cmd, mDrawImage.mImage, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGradientPipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGradientPipelineLayout, 0, 1, &mDrawImageDescriptor, 0, nullptr);
+    vkCmdDispatch(cmd, std::ceil(mDrawExtent.width / 16.0), std::ceil(mDrawExtent.height / 16.0), 1);
 }

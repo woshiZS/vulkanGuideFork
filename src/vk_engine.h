@@ -4,6 +4,7 @@
 #pragma once
 
 #include <vk_types.h>
+#include <vk_descriptors.h>
 
 struct DeletionQueue
 {
@@ -59,12 +60,24 @@ public:
 
 	//run main loop
 	void run();
+
+public:
+	DescriptorAllocator mGlobalDescriptorAllocator;
+
+	VkDescriptorSet mDrawImageDescriptor;
+	VkDescriptorSetLayout mDrawImageDescriptorLayout;
+
+	VkPipeline mGradientPipeline;
+	VkPipelineLayout mGradientPipelineLayout;
 private:
 
 	void initVulkan();
 	void initSwapChain();
 	void initCommands();
 	void initSyncStructures();
+	void initDescriptors();
+	void initPipelines();
+	void initBackgroundPipelines();
 	
 	void createSwapChain(uint32_t width, uint32_t height);
 	void destroySwapChain();
