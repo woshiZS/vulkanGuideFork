@@ -14,3 +14,8 @@
 修改方法也很简单，将swapchain wait（vkQueueSubmit2 signal）的semaphore数量修改成和swapchain image count数量挂钩的即可。
 
 最后一点，官方文档提到VK_EXT_swapchain_maintenance1这个拓展，提供了一个带有signaled fence版本的vkQueuePresent，可以确保上面问题正确处理的同时，还能保证在shutdown clean resource的时候，swapchain资源是没有被占用的。
+
+
+
+### Chapter2 Drawing with compute
+
