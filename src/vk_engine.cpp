@@ -13,6 +13,10 @@
 #include <vk_types.h>
 #include <vk_pipelines.h>
 
+#include "imgui.h"
+#include "imgui_impl_sdl2.h"
+#include "imgui_impl_vulkan.h"
+
 #include <chrono>
 #include <thread>
 
@@ -44,6 +48,7 @@ void VulkanEngine::init()
     initSyncStructures();
     initDescriptors();
     initPipelines();
+    initImgui();
 
     // everything went fine
     _isInitialized = true;
@@ -290,6 +295,18 @@ void VulkanEngine::initCommands()
 
         VK_CHECK(vkAllocateCommandBuffers(mLogicalDevice, &cmdAllocInfo, &mFrames[i].mCommandBuffer));
     }
+
+    VK_CHECK(vkCreateCommandPool(mLogicalDevice, &commandPoolInfo, nullptr, &mImCommandPool));
+
+    VkCommandBufferAllocateInfo cmdAllocInfo = vkinit::command_buffer_allocate_info(mImCommandPool, 1);
+
+    VK_CHECK(vkAllocateCommandBuffers(mLogicalDevice, &cmdAllocInfo, &mImCommandBuffer));
+
+    mMainDeletionQueue.push_functions([&]()
+        {
+            vkDestroyCommandPool(mLogicalDevice, mImCommandPool, nullptr);
+        }
+    );
 }
 
 void VulkanEngine::initSyncStructures() 
@@ -308,6 +325,10 @@ void VulkanEngine::initSyncStructures()
     {
         VK_CHECK(vkCreateSemaphore(mLogicalDevice, &semaphoreInfo, nullptr, &mRenderFinishedSemaphores[i]));
     }
+
+    VK_CHECK(vkCreateFence(mLogicalDevice, &fenceInfo, nullptr, &mImFence));
+
+    mMainDeletionQueue.push_functions([&]() { vkDestroyFence(mLogicalDevice, mImFence, nullptr); });
 }
 
 void VulkanEngine::initDescriptors()
@@ -344,12 +365,12 @@ void VulkanEngine::initDescriptors()
     vkUpdateDescriptorSets(mLogicalDevice, 1, &drawImageWrite, 0, nullptr);
 
     mMainDeletionQueue.push_functions(
-        [&]() 
-        {
-            mGlobalDescriptorAllocator.destroyPool(mLogicalDevice);
-            vkDestroyDescriptorSetLayout(mLogicalDevice, mDrawImageDescriptorLayout, nullptr);
-        }
-    );
+[&]()
+{
+    mGlobalDescriptorAllocator.destroyPool(mLogicalDevice);
+    vkDestroyDescriptorSetLayout(mLogicalDevice, mDrawImageDescriptorLayout, nullptr);
+}
+);
 }
 
 void VulkanEngine::initPipelines()
@@ -410,7 +431,7 @@ void VulkanEngine::createSwapChain(uint32_t width, uint32_t height)
         .add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
         .build()
         .value();
-    
+
     mSwapChainExtent = vkbSwapChain.extent;
     mSwapChain = vkbSwapChain.swapchain;
     mSwapChainImages = vkbSwapChain.get_images().value();
@@ -441,4 +462,53 @@ void VulkanEngine::drawBackground(VkCommandBuffer cmd)
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGradientPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mGradientPipelineLayout, 0, 1, &mDrawImageDescriptor, 0, nullptr);
     vkCmdDispatch(cmd, std::ceil(mDrawExtent.width / 16.0), std::ceil(mDrawExtent.height / 16.0), 1);
+}
+
+void VulkanEngine::immediateSubmit(std::function<void(VkCommandBuffer cmd)> && function)
+{
+    VK_CHECK(vkResetFences(mLogicalDevice, 1, &mImFence));
+    VK_CHECK(vkResetCommandBuffer(mImCommandBuffer, 0));
+
+    VkCommandBuffer cmd = mImCommandBuffer;
+    VkCommandBufferBeginInfo beginInfo = vkinit::command_buffer_begin_info(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+
+    VK_CHECK(vkBeginCommandBuffer(cmd, &beginInfo));
+
+    function(cmd);
+
+    VK_CHECK(vkEndCommandBuffer(cmd));
+
+    VkCommandBufferSubmitInfo cmdInfo = vkinit::command_buffer_submit_info(cmd);
+    VkSubmitInfo2 submit = vkinit::submit_info(&cmdInfo, nullptr, nullptr);
+
+    // todo: execute this on another queue.
+    VK_CHECK(vkQueueSubmit2(mGraphicQueue, 1, &submit, mImFence));
+
+    VK_CHECK(vkWaitForFences(mLogicalDevice, 1, &mImFence, true, 9999999999));
+}
+
+void VulkanEngine::initImgui()
+{
+    VkDescriptorPoolSize poolSizes[] = {
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1000},
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1000 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1000 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1000 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1000 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1000 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1000 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1000 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1000 },
+        { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1000 }
+    };
+    VkDescriptorPoolCreateInfo poolInfo;
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.pNext = nullptr;
+    poolInfo.poolSizeCount = static_cast<uint32_t>(std::size(poolSizes));
+    poolInfo.pPoolSizes = poolSizes;
+    poolInfo.maxSets = 1000;
+    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+
+    VkDescriptorPool imguiPool;
+    VK_CHECK(vkCreateDescriptorPool(mLogicalDevice, &poolInfo, nullptr, &imguiPool));
 }

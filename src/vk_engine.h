@@ -69,6 +69,13 @@ public:
 
 	VkPipeline mGradientPipeline;
 	VkPipelineLayout mGradientPipelineLayout;
+
+	// immediate submit structures
+	VkFence mImFence;
+	VkCommandBuffer mImCommandBuffer;
+	VkCommandPool mImCommandPool;
+
+	void immediateSubmit(std::function<void(VkCommandBuffer cmd)>&& function);
 private:
 
 	void initVulkan();
@@ -78,6 +85,7 @@ private:
 	void initDescriptors();
 	void initPipelines();
 	void initBackgroundPipelines();
+	void initImgui();
 	
 	void createSwapChain(uint32_t width, uint32_t height);
 	void destroySwapChain();
